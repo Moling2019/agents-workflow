@@ -164,5 +164,34 @@
                 (should (equal (nth 4 form) (if explicit "token" "")))))))
       (delete-directory root t))))
 
+;;;; Personal Codex program
+
+(ert-deftest codex-routing-test-personal-program ()
+  "Personal codex agents use the personal program; others keep the default."
+  (let* ((prog (make-temp-file "aw-codex-personal"))
+         (codex-cli-program "codex")
+         (personal (make-agents-workflow-agent
+                    :name "p" :backend 'codex
+                    :metadata '(:config-home "~/.codex-personal")))
+         (work (make-agents-workflow-agent :name "w" :backend 'codex))
+         (claude (make-agents-workflow-agent
+                  :name "c" :backend 'claude
+                  :metadata '(:config-home "~/.claude-personal"))))
+    (unwind-protect
+        (progn
+          (set-file-modes prog #o755)
+          (let ((agents-workflow-personal-codex-program prog))
+            (should (equal (agents-workflow--agent-codex-program personal) prog))
+            (should (equal (agents-workflow--agent-codex-program work) "codex"))
+            (should (equal (agents-workflow--agent-codex-program claude) "codex")))
+          (let ((agents-workflow-personal-codex-program nil))
+            (should (equal (agents-workflow--agent-codex-program personal)
+                           "codex")))
+          (let ((agents-workflow-personal-codex-program
+                 (concat prog "-missing")))
+            (should (equal (agents-workflow--agent-codex-program personal)
+                           "codex"))))
+      (delete-file prog))))
+
 (provide 'codex-routing-tests)
 ;;; codex-routing-tests.el ends here

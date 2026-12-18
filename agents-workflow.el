@@ -1722,7 +1722,9 @@ WORKFLOW is used for emitting completion events."
           (pcase backend
             ('codex (agents-workflow--build-codex-autonomous-args agent actual-prompt))
             (_ (agents-workflow--build-claude-autonomous-args agent actual-prompt))))
-         (program (agents-workflow--backend-program backend))
+         (program (if (eq backend 'codex)
+                      (agents-workflow--agent-codex-program agent)
+                    (agents-workflow--backend-program backend)))
          (args (append (agents-workflow--backend-base-switches backend) backend-args))
          (default-directory (agents-workflow-agent-directory agent)))
 
@@ -2108,6 +2110,31 @@ sessions — separate from the default (work) `~/.omp/agent/'.  Set to nil to
 leave omp on the default profile."
   :type '(choice (const :tag "Disable" nil) string)
   :group 'agents-workflow)
+
+(defcustom agents-workflow-personal-codex-program nil
+  "Codex CLI program for personal codex agents.
+When non-nil and executable, codex agents whose metadata sets
+`:config-home' (a personal account home such as ~/.codex-personal) launch
+this program instead of `codex-cli-program', so a personal Codex install
+can run alongside a separately managed (work) one.  Nil, or a path that is
+not executable, falls back to `codex-cli-program'."
+  :type '(choice (const :tag "Use `codex-cli-program'" nil) file)
+  :group 'agents-workflow)
+
+(defun agents-workflow--agent-codex-program (agent)
+  "Return the Codex CLI program to launch for AGENT.
+A codex AGENT with a `:config-home' uses
+`agents-workflow-personal-codex-program' when that is set and executable;
+every other agent uses `codex-cli-program'."
+  (let ((personal (and agents-workflow-personal-codex-program
+                       (eq (agents-workflow-agent-backend agent) 'codex)
+                       (plist-get (agents-workflow-agent-metadata agent)
+                                  :config-home)
+                       (expand-file-name
+                        agents-workflow-personal-codex-program))))
+    (if (and personal (file-executable-p personal))
+        personal
+      codex-cli-program)))
 
 (defun agents-workflow--agent-account-env (agent)
   "Return extra `process-environment' entries to run AGENT under a chosen account.
@@ -2803,11 +2830,13 @@ cannot accidentally resume the original conversation."
                       (plist-put (copy-sequence
                                   (agents-workflow-agent-metadata agent))
                                  :codex-notify-token notify-token))
-                (codex-cli--start
-                 dir instance-name
-                 (append (list "-c" (concat "notify="
-                                           (json-serialize notify-command)))
-                         resume-switches)))))
+                (let ((codex-cli-program
+                       (agents-workflow--agent-codex-program agent)))
+                  (codex-cli--start
+                   dir instance-name
+                   (append (list "-c" (concat "notify="
+                                             (json-serialize notify-command)))
+                           resume-switches))))))
         (when buffer
           (setf (agents-workflow-agent-buffer agent) buffer)
           (when wf
