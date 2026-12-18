@@ -68,6 +68,214 @@ Nil disables remote discovery.  Local monitor records remain available."
 (defvar metaflow-runs--argo-last-attempt 0 "Epoch of the last discovery attempt.")
 (defvar metaflow-runs--argo-target nil "Context and namespace of cached records.")
 
+(defcustom metaflow-runs-child-record-roots nil
+  "S3 roots containing FLOW/RUN/STEP/TASK/status.json child identity records.
+Each record must contain job_id and may contain url.  Configure roots for
+the selected Argo namespace.  Discovery verifies status through the SJEM
+CLI; it never infers live Spark status from an old artifact's timestamp."
+  :type '(repeat string)
+  :group 'metaflow-runs)
+
+(defcustom metaflow-runs-aws-profile nil
+  "AWS CLI profile for reading durable child records."
+  :type '(choice (const nil) string)
+  :group 'metaflow-runs)
+
+(defcustom metaflow-runs-aws-region nil
+  "AWS region for reading durable child records."
+  :type '(choice (const nil) string)
+  :group 'metaflow-runs)
+
+(defcustom metaflow-runs-sjem-program "sjem"
+  "SJEM inspection CLI executable, or its absolute path."
+  :type 'string
+  :group 'metaflow-runs)
+
+(defcustom metaflow-runs-sjem-environment "prod"
+  "SJEM environment containing the discovered Spark children."
+  :type '(choice (const "prod") (const "qa"))
+  :group 'metaflow-runs)
+
+(defconst metaflow-runs--child-script
+  (expand-file-name "bin/metaflow_children.py"
+                    (file-name-directory (or load-file-name buffer-file-name)))
+  "Path to the standard-library-only remote child discovery helper.")
+
+(defvar metaflow-runs--child-records nil "Cached remote child observations.")
+(defvar metaflow-runs--child-process nil "Shared child discovery process.")
+(defvar metaflow-runs--child-error nil "Latest child discovery error.")
+(defvar metaflow-runs--child-failed nil "Whether the entire last query failed.")
+(defvar metaflow-runs--child-target nil "Configuration of cached child records.")
+(defvar metaflow-runs--child-last-attempt 0 "Last child discovery attempt time.")
+
+(defun metaflow-runs--run-key (run)
+  "Return the exact namespace, flow and run identity of RUN."
+  (mapcar (lambda (key) (alist-get key run)) '(namespace flow run_id)))
+
+(defun metaflow-runs--child-config ()
+  "Return the configuration identifying the current child discovery scope."
+  (list metaflow-runs-argo-context metaflow-runs-argo-namespace
+        metaflow-runs-child-record-roots metaflow-runs-aws-profile
+        metaflow-runs-aws-region metaflow-runs-sjem-program
+        metaflow-runs-sjem-environment))
+
+(defun metaflow-runs--merge-children (records)
+  "Overlay exact remote child observations on parent RECORDS."
+  (if (not (equal metaflow-runs--child-target (metaflow-runs--child-config)))
+      records
+    (let ((seen (make-hash-table :test #'equal)) result)
+      (dolist (record records)
+        (let* ((remote (cl-find (metaflow-runs--run-key record)
+                               metaflow-runs--child-records
+                               :key #'metaflow-runs--run-key :test #'equal))
+               (children (alist-get 'children remote))
+               (job-id (alist-get 'job_id record)))
+          (when (or (null children)
+                    (and job-id (not (cl-find job-id children
+                                            :key (lambda (c) (alist-get 'job_id c))
+                                            :test #'equal))))
+            (when (alist-get 'error remote)
+              (setf (alist-get 'child_error record) (alist-get 'error remote)))
+            (push record result))
+          (dolist (child children)
+            (let ((key (cons (alist-get 'job_id child) (metaflow-runs--run-key record))))
+              (unless (gethash key seen)
+                (puthash key t seen)
+                (let* ((local (cl-find-if
+                               (lambda (r)
+                                 (and (equal (metaflow-runs--run-key r)
+                                             (metaflow-runs--run-key record))
+                                      (equal (alist-get 'job_id r)
+                                             (alist-get 'job_id child)))) records))
+                       (row (copy-tree (or local record))))
+                  (dolist (field '(job_id url task spark_state updated verified
+                                         databricks_run_id error))
+                    (setf (alist-get field row) (alist-get field child)))
+                  (unless local (setf (alist-get 'child_directory row) nil))
+                  (setf (alist-get 'id row)
+                        (format "%s::%s" (alist-get 'id record) (alist-get 'job_id child))
+                        (alist-get 'child_error row) (alist-get 'error remote)
+                        (alist-get 'stale row)
+                        (or (alist-get 'stale child)
+                            (and (not (member (alist-get 'spark_state child)
+                                              '("COMPLETED" "FAILED" "CANCELLED")))
+                                 (or metaflow-runs--child-failed
+                                     (> (- (float-time) (or (alist-get 'updated child) 0))
+                                        metaflow-runs-stale-seconds))))
+                        (alist-get 'monitor_state row)
+                        (if (or (alist-get 'stale row) (alist-get 'error remote))
+                            "ERROR" "LIVE"))
+                  (push row result)))))))
+      (nreverse result))))
+
+(defun metaflow-runs--redisplay ()
+  "Apply cached discovery results to existing dashboards without new queries."
+  (dolist (buffer (buffer-list))
+    (with-current-buffer buffer
+      (when (and (derived-mode-p 'claude-dashboard-mode)
+                 (cl-find "metaflow" claude-dashboard--panels
+                          :key (lambda (p) (plist-get p :name)) :test #'equal))
+        (metaflow-runs--refresh t)
+        (let ((claude-dashboard--panels
+               (mapcar (lambda (p) (plist-put (copy-sequence p) :refresh nil))
+                       claude-dashboard--panels)))
+          (claude-dashboard-refresh-all))))))
+
+(defun metaflow-runs--child-fetch (records)
+  "Asynchronously discover and verify remote children for parent RECORDS."
+  (when (and metaflow-runs-child-record-roots records
+             (not (process-live-p metaflow-runs--child-process))
+             (>= (- (float-time) metaflow-runs--child-last-attempt)
+                 metaflow-runs-refresh-interval))
+    (setq metaflow-runs--child-last-attempt (float-time))
+    (let* ((target (metaflow-runs--child-config))
+           (runs (make-hash-table :test #'equal))
+           (output (generate-new-buffer " *metaflow-child-output*"))
+           (errors (generate-new-buffer " *metaflow-child-errors*")))
+      (unless (equal target metaflow-runs--child-target)
+        (setq metaflow-runs--child-target target
+              metaflow-runs--child-records nil
+              metaflow-runs--child-failed nil
+              metaflow-runs--child-error nil))
+      (dolist (record records)
+        (when (and (alist-get 'flow_name record)
+                   (not (member (alist-get 'run_id record) '(nil "" "—"))))
+          (let* ((key (metaflow-runs--run-key record))
+                 (run (or (gethash key runs)
+                          (puthash key (copy-tree record) runs))))
+            (when (alist-get 'job_id record)
+              (push (copy-tree record) (alist-get 'children run))))))
+      (condition-case err
+          (let ((proc
+                 (make-process
+                  :name "metaflow-children" :buffer output :stderr errors
+                  :noquery t :connection-type 'pipe
+                  :command (list databricks-runs-python metaflow-runs--child-script)
+                  :sentinel
+                  (lambda (process _event)
+                    (when (memq (process-status process) '(exit signal))
+                      (when-let ((timer (process-get process 'timeout)))
+                        (cancel-timer timer))
+                      (unwind-protect
+                          (when (equal target (metaflow-runs--child-config))
+                            (condition-case failure
+                                (progn
+                                  (unless (= (process-exit-status process) 0)
+                                    (error "%s" (with-current-buffer errors
+                                                  (buffer-substring-no-properties
+                                                   (point-min) (min (point-max) 2001)))))
+                                  (let* ((json-object-type 'alist)
+                                         (json-array-type 'list)
+                                         (json-false nil)
+                                         (data (with-current-buffer output
+                                                 (goto-char (point-min)) (json-read))))
+                                    (unless (assq 'runs data)
+                                      (error "Child response has no run list"))
+                                    (setq metaflow-runs--child-records (alist-get 'runs data)
+                                          metaflow-runs--child-failed nil
+                                          metaflow-runs--child-error
+                                          (mapconcat #'identity
+                                                     (delq nil (mapcar
+                                                                (lambda (r) (alist-get 'error r))
+                                                                metaflow-runs--child-records))
+                                                     "; "))
+                                    (when (string-empty-p metaflow-runs--child-error)
+                                      (setq metaflow-runs--child-error nil))))
+                              (error (setq metaflow-runs--child-failed t
+                                           metaflow-runs--child-error
+                                           (error-message-string failure)))))
+                        (kill-buffer output) (kill-buffer errors)
+                        (process-put process 'finished t))
+                      (metaflow-runs--redisplay))))))
+            (setq metaflow-runs--child-process proc)
+            (process-put proc 'timeout
+                         (run-at-time 120 nil
+                                      (lambda ()
+                                        (when (process-live-p proc)
+                                          (with-current-buffer errors
+                                            (insert "Child discovery exceeded 120 seconds"))
+                                          (delete-process proc)))))
+            (process-send-string
+             proc (json-encode
+                   `((roots . ,(vconcat metaflow-runs-child-record-roots))
+                     (profile . ,metaflow-runs-aws-profile)
+                     (region . ,metaflow-runs-aws-region)
+                     (sjem . ,metaflow-runs-sjem-program)
+                     (environment . ,metaflow-runs-sjem-environment)
+                     (runs . ,(vconcat
+                               (mapcar (lambda (r)
+                                         (setf (alist-get 'children r)
+                                               (vconcat (alist-get 'children r))) r)
+                                       (hash-table-values runs)))))))
+            (process-send-eof proc))
+        (error
+         (setq metaflow-runs--child-failed t
+               metaflow-runs--child-error (error-message-string err))
+         (when (process-live-p metaflow-runs--child-process)
+           (delete-process metaflow-runs--child-process))
+         (when (buffer-live-p output) (kill-buffer output))
+         (when (buffer-live-p errors) (kill-buffer errors)))))))
+
 (defun metaflow-runs--argo-record (workflow)
   "Normalize one remote WORKFLOW without assuming Spark child completion."
   (let* ((metadata (alist-get 'metadata workflow))
@@ -241,7 +449,9 @@ Check its command to avoid treating a recycled PID as a working monitor."
       (and attrs
            (or (null directory)
                (and (stringp args)
-                    (string-match-p "\\(?:launch_monitored\\|monitor_job\\)\\.py" args)
+                    (string-match-p
+                     (concat "\\(?:launch\\(?:_monitored\\)?\\|run_monitored"
+                             "\\|monitor_job\\|backfill\\)\\.py") args)
                     (string-match-p (regexp-quote directory) args)))))))
 
 (defun metaflow-runs--capture (regexp text)
@@ -299,7 +509,7 @@ Keep separate Spark children; collapse rearmed watchers for the same ID."
      ((> (- now stamp) metaflow-runs-stale-seconds) "STALE")
      (t "LIVE"))))
 
-(defun metaflow-runs--read-launch (directory)
+(defun metaflow-runs--read-standard-launch (directory)
   "Return one record per Spark child for launch DIRECTORY."
   (let* ((log (metaflow-runs--read-text (expand-file-name "flow.log" directory)))
          (monitor (metaflow-runs--json (expand-file-name "monitor.json" directory)))
@@ -400,6 +610,118 @@ Keep separate Spark children; collapse rearmed watchers for the same ID."
            (error . ,(alist-get 'error child-result)))))
      (or children '(nil)))))
 
+(defun metaflow-runs--read-native-launch (directory)
+  "Read a supervised native launcher and its Spark child in DIRECTORY."
+  (let* ((row (car (metaflow-runs--read-standard-launch directory)))
+         (monitor (metaflow-runs--json (expand-file-name "monitor.json" directory)))
+         (heartbeat (metaflow-runs--json (expand-file-name "heartbeat.json" directory)))
+         (result (metaflow-runs--json (expand-file-name "result.json" directory)))
+         (summary (alist-get 'summary (metaflow-runs--json
+                                      (expand-file-name "sjem-status.json" directory))))
+         (state (or result heartbeat))
+         (job-id (or (alist-get 'child_id state) (alist-get 'child_id heartbeat)))
+         (code (alist-get 'parent_exit state))
+         (alive (metaflow-runs--alive-p (alist-get 'pid monitor) directory))
+         (stamp (or (alist-get 'checked_epoch heartbeat) 0))
+         (fresh (<= (- (float-time) stamp) metaflow-runs-stale-seconds))
+         (spark (string-remove-prefix
+                 "JOB_STATUS_" (or (alist-get 'child_status state)
+                                    (alist-get 'child_status heartbeat) "UNKNOWN")))
+         (terminal (member spark '("COMPLETED" "FAILED" "CANCELLED")))
+         (parent (cond ((and (numberp code) (= code 0)) "SUCCESS")
+                       ((numberp code) "FAILED")
+                       ((and (not result) alive fresh) "RUNNING")
+                       (t "UNKNOWN")))
+         (health (cond ((equal (alist-get 'result result) "monitor_timeout") "TIMEOUT")
+                       ((and result (or (not terminal)
+                                        (eq (alist-get 'secret_cleanup_verified result)
+                                            :false))) "ERROR")
+                       ((and result terminal) "DONE")
+                       ((not alive) "STOPPED")
+                       ((not heartbeat) "STARTING")
+                       ((not fresh) "STALE")
+                       (t "LIVE"))))
+    ;; An unrelated or partial summary must not supply another child's URL.
+    (unless (equal job-id (alist-get 'jobId summary)) (setq summary nil))
+    (setf (alist-get 'id row) (concat directory "::" (or job-id "flow"))
+          (alist-get 'run_id row) (or (alist-get 'run_id state)
+                                     (alist-get 'run_id row))
+          (alist-get 'parent_state row) parent
+          (alist-get 'launcher_state row) parent
+          (alist-get 'spark_state row) spark
+          (alist-get 'monitor_state row) health
+          (alist-get 'stale row) (and (not terminal) (not (equal health "LIVE")))
+          (alist-get 'updated row) stamp
+          (alist-get 'job_id row) job-id
+          (alist-get 'databricks_run_id row) (alist-get 'cloudProviderJobId summary)
+          (alist-get 'url row) (or (alist-get 'child_url state)
+                                   (alist-get 'child_url heartbeat)
+                                   (alist-get 'cloudProviderJobUrl summary))
+          (alist-get 'error row) (alist-get 'error result)
+          (alist-get 'end_time row)
+          (if (and result terminal (member parent '("SUCCESS" "FAILED")))
+              (* 1000 (or (metaflow-runs--epoch (alist-get 'finished_at result)) 0))
+            0))
+    (list row)))
+
+(defun metaflow-runs--read-queue (directory)
+  "Read finite backfill progress from DIRECTORY without inventing a flow."
+  (let* ((plan (metaflow-runs--json (expand-file-name "plan.json" directory)))
+         (ledger (metaflow-runs--json (expand-file-name "ledger.json" directory)))
+         (monitor (metaflow-runs--json (expand-file-name "queue-monitor.json" directory)))
+         (result-file (expand-file-name "queue-result.json" directory))
+         (result (metaflow-runs--json result-file))
+         (heartbeat (metaflow-runs--json (expand-file-name "heartbeat.json" directory)))
+         (start (metaflow-runs--mtime (expand-file-name "queue-monitor.json" directory)))
+         (alive (metaflow-runs--alive-p (alist-get 'pid monitor) directory))
+         (first (metaflow-runs--epoch (concat (alist-get 'start_date plan) "T00:00:00Z")))
+         (last (metaflow-runs--epoch (concat (alist-get 'end_date plan) "T00:00:00Z")))
+         (total (if (alist-get 'dates plan)
+                    (length (alist-get 'dates plan))
+                  (1+ (round (/ (- last first) 86400)))))
+         (completed (mapcar #'car (seq-filter
+                                  (lambda (entry)
+                                    (equal (alist-get 'status (cdr entry)) "complete"))
+                                  ledger)))
+         (active (alist-get 'receipt heartbeat))
+         (child (and active (file-directory-p active)
+                     (car (metaflow-runs--read-native-launch active))))
+         state progress)
+    ;; Old queue results survive a resume; only the current attempt is terminal.
+    (when (< (metaflow-runs--mtime result-file) start) (setq result nil))
+    (dolist (entry (alist-get 'verified_existing plan))
+      (cl-pushnew (car entry) completed :test #'equal))
+    (setq state (cond ((equal (alist-get 'status result) "complete") "SUCCESS")
+                      ((equal (alist-get 'status result) "stopped") "BLOCKED")
+                      (alive "RUNNING") (t "UNKNOWN"))
+          progress (format "%d/%d" (length completed) total))
+    (list `((id . ,(concat directory "::queue"))
+            (flow . ,(or (alist-get 'display_name plan) "Wolt L1 backfill"))
+            (run_id . ,progress) (directory . ,directory)
+            (parent_source . "Local backfill queue")
+            (parent_state . ,state) (launcher_state . ,state)
+            (spark_state . ,(or (alist-get 'spark_state child) "—"))
+            (monitor_state . ,(cond ((equal state "BLOCKED") "STOPPED")
+                                    ((equal state "SUCCESS") "DONE")
+                                    (alive "LIVE") (t "STOPPED")))
+            (stale . ,(alist-get 'stale child))
+            (start_time . ,(* 1000 start))
+            (end_time . ,(if (member state '("SUCCESS" "BLOCKED"))
+                            (* 1000 (metaflow-runs--mtime result-file)) 0))
+            (url . ,(alist-get 'url child))
+            (progress . ,progress) (active_day . ,(alist-get 'day heartbeat))
+            (error . ,(alist-get 'error result))))))
+
+(defun metaflow-runs--read-launch (directory)
+  "Read standard, native or backfill launch records from DIRECTORY."
+  (cond ((file-exists-p (expand-file-name "queue-monitor.json" directory))
+         (metaflow-runs--read-queue directory))
+        ((or (file-exists-p (expand-file-name "heartbeat.json" directory))
+             (alist-get 'result (metaflow-runs--json
+                                (expand-file-name "result.json" directory))))
+         (metaflow-runs--read-native-launch directory))
+        (t (metaflow-runs--read-standard-launch directory))))
+
 (defvar metaflow-runs--local-cache nil
   "Local records shared by automatic dashboard refreshes.")
 
@@ -434,6 +756,7 @@ and sorting cannot modify the shared local records."
         (dolist (dir (directory-files root t directory-files-no-dot-files-regexp t))
           (when (and (file-directory-p dir)
                      (or (file-exists-p (expand-file-name "flow.log" dir))
+                         (file-exists-p (expand-file-name "queue-monitor.json" dir))
                          (file-exists-p (expand-file-name "workflow.json" dir)))
                      (not (gethash (file-truename dir) seen)))
             (puthash (file-truename dir) t seen)
@@ -454,11 +777,13 @@ Automatic refreshes share local scans for one refresh interval."
   (let ((records (metaflow-runs--local-records
                   (or cached-only claude-dashboard--automatic-refresh))))
     (setq metaflow-runs--cache
-          (sort (if metaflow-runs-argo-context
-                    (metaflow-runs--merge-argo records)
-                  records)
+          (sort (metaflow-runs--merge-children
+                 (if metaflow-runs-argo-context
+                     (metaflow-runs--merge-argo records)
+                   records))
                 (lambda (a b)
-                  (> (alist-get 'start_time a) (alist-get 'start_time b)))))))
+                  (> (alist-get 'start_time a) (alist-get 'start_time b)))))
+    (unless cached-only (metaflow-runs--child-fetch metaflow-runs--cache))))
 
 (defun metaflow-runs--status-text (state &optional stale)
   "Return full STATE text, marking STALE observations as unverified."
@@ -528,6 +853,11 @@ Multiple known namespaces remain separate, with unknown records unassigned."
 (defun metaflow-runs--entries ()
   "Return the cached Metaflow rows for the dashboard."
   (append
+   (when (and metaflow-runs-child-record-roots metaflow-runs--child-error)
+     (list (list "metaflow:child-error"
+                 (vector (propertize "Spark discovery incomplete"
+                                     'help-echo metaflow-runs--child-error)
+                         "" "?" "" (metaflow-runs--status-cell "ERROR") ""))))
    (when (and metaflow-runs-argo-context metaflow-runs--argo-error)
      (list (list "metaflow:argo-error"
                  (vector (propertize "Argo discovery unavailable"
@@ -570,8 +900,8 @@ Multiple known namespaces remain separate, with unknown records unassigned."
       (let ((inhibit-read-only t))
         (erase-buffer)
         (insert (format "%s/%s\n\n" (alist-get 'flow run) (alist-get 'run_id run)))
-        (dolist (key '(parent_state parent_source argo_url launcher_state spark_state monitor_state task job_id
-                                      databricks_run_id url error))
+        (dolist (key '(parent_state parent_source progress active_day argo_url launcher_state spark_state monitor_state task job_id
+                                      databricks_run_id url error child_error))
           (insert (format "%s: %s\n" key (or (alist-get key run) "—"))))
         (when-let ((updated (alist-get 'updated run)))
           (insert (format "Last Spark observation: %s\n"
@@ -599,6 +929,11 @@ Multiple known namespaces remain separate, with unknown records unassigned."
                             (alist-get 'monitor_state previous)))
             (insert (format "Namespace: %s\n"
                             (or (alist-get 'namespace previous) "not recorded")))
+            (when-let ((url (alist-get 'url previous)))
+              (insert-text-button
+               (format "%s: %s" (or (alist-get 'job_id previous) "Spark child") url)
+               'follow-link t 'action (lambda (_button) (browse-url url)))
+              (insert "\n"))
             (when-let ((directory (alist-get 'directory previous)))
               (insert-text-button directory 'follow-link t
                                   'action (lambda (_button) (dired directory)))
@@ -606,7 +941,9 @@ Multiple known namespaces remain separate, with unknown records unassigned."
           (insert "\n"))
         (dolist (dir (delq nil (list (alist-get 'directory run)
                                      (alist-get 'child_directory run))))
-          (dolist (name '("flow.log" "flow-result.json" "workflow.json"
+          (dolist (name '("flow.log" "queue.log" "queue-result.json" "ledger.json"
+                          "heartbeat.json" "sjem-status.json" "result.json"
+                          "flow-result.json" "workflow.json"
                           "parent-status.json" "monitor.json"
                           "status.json" "result.json" "monitor-error.txt"
                           "diagnosis.json" "databricks-diagnosis.json"))
@@ -620,11 +957,29 @@ Multiple known namespaces remain separate, with unknown records unassigned."
       (pop-to-buffer (current-buffer)))))
 
 (defun metaflow-runs--open (_panel row-id)
-  "Open ROW-ID's Databricks child, falling back to local details."
-  (let ((url (alist-get 'url (metaflow-runs--find row-id))))
-    (if (and (stringp url) (string-match-p "\\`https?://" url))
-        (browse-url url)
-      (metaflow-runs--details nil row-id))))
+  "Open ROW-ID's child, choosing among children of the exact current run."
+  (let* ((run (metaflow-runs--find row-id))
+         (children (or (alist-get 'history run) (list run)))
+         (seen nil) choices)
+    (dolist (child children)
+      (let ((url (alist-get 'url child)))
+        (when (and (equal (metaflow-runs--run-key run) (metaflow-runs--run-key child))
+                   (stringp url) (string-match-p "\\`https?://" url)
+                   (not (member url seen)))
+          (push url seen)
+          (push (cons (format "%s  %s  %s" (alist-get 'task child)
+                              (alist-get 'job_id child) (alist-get 'spark_state child))
+                      url) choices))))
+    (cond
+     ((cdr choices)
+      (browse-url (cdr (assoc (completing-read "Spark child: " choices nil t) choices))))
+     (choices (browse-url (cdar choices)))
+     ((alist-get 'argo_url run)
+      (message "No Spark child URL discovered yet; opening the Argo workflow")
+      (browse-url (alist-get 'argo_url run)))
+     (t
+      (metaflow-runs--details nil row-id)
+      (message "No Spark child URL discovered; showing recorded details")))))
 
 (defun metaflow-runs--flow-url (run)
   "Build RUN's Metaflow UI URL from the configured template."
@@ -654,7 +1009,10 @@ Multiple known namespaces remain separate, with unknown records unassigned."
   "Open the local flow log associated with ROW-ID."
   (let* ((run (metaflow-runs--find row-id))
          (directory (alist-get 'directory run))
-         (file (and directory (expand-file-name "flow.log" directory))))
+         (file (and directory
+                    (expand-file-name
+                     (if (file-exists-p (expand-file-name "queue-monitor.json" directory))
+                         "queue.log" "flow.log") directory))))
     (if (and file (file-exists-p file))
         (find-file file)
       (if (alist-get 'argo_url run)

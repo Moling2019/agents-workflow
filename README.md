@@ -233,8 +233,8 @@ An unknown-state icon with an `unverified` tooltip means the last observation is
 the watcher stopped, timed out, failed, or its status is over two minutes old.
 Completed child results remain terminal even after their watcher exits.
 
-Use **f** to open the Metaflow flow UI, **RET** for the child's recorded
-Databricks URL, **d** for full IDs,
+Use **f** to open the Metaflow flow UI, **RET** for the child's Databricks URL
+(a chooser appears for multiple children of the current run), **d** for full IDs,
 states, run history and evidence files, **l** for the latest flow log, and
 **C-o** to expand from 3 to 30 unique flows.
 `M-x list-metaflow-runs` opens the section independently;
@@ -258,6 +258,26 @@ supplement remote runs with Spark IDs, status and diagnostics, without duplicate
 rows. Runs appear even without local records; their independent Spark status
 remains unknown until child evidence is available. Local-only mode is still
 available by leaving `metaflow-runs-argo-context` nil.
+
+For child discovery independent of local monitors, set
+`metaflow-runs-child-record-roots` to the S3 roots where your flows publish
+`FLOW/RUN/STEP/TASK/status.json` containing `job_id` and optionally `url`.
+The pin-generation lifecycle helper already publishes this format. Configure
+roots for the selected namespace, `metaflow-runs-aws-profile`, and
+`metaflow-runs-aws-region` for storage access. Set `metaflow-runs-sjem-program`
+to the installed SJEM inspection CLI (default `sjem`) and
+`metaflow-runs-sjem-environment` to `prod` or `qa`. The collector requires Python
+3.9+, AWS CLI, and authenticated access to both services.
+
+Discovery reads exact flow/run prefixes and verifies each child by ID through
+SJEM, including the current Databricks attempt URL. Calls run asynchronously,
+shared across dashboards, with four workers, 20-second command timeouts and a
+100-second collection deadline. Verified terminal results are cached; active
+children are checked again each refresh. Failed queries retain known links,
+mark unverified statuses, and display a discovery warning. Results redraw the
+panel when they arrive. If no child URL exists yet, **RET** opens the Argo
+workflow when available. Flows that do not publish child records still need a
+local monitor; parent status alone cannot establish Spark status.
 
 The standard persistent monitor root is `~/.local/state/metaflow/jobs`.
 Legacy defaults also include `pin-job-monitors` under Emacs's temporary directory

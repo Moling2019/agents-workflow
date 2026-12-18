@@ -1,4 +1,5 @@
 EMACS ?= emacs
+PYTHON ?= python3
 ELPA_DIR := $(HOME)/.emacs.d/elpa
 
 # Discover dependency directories (works with any version suffix)
@@ -17,6 +18,7 @@ TEST_FILES := $(wildcard test/*-tests.el)
 all: checkdoc compile test
 
 test:
+	$(PYTHON) -m unittest discover -s test -p 'test_*.py'
 	$(EMACS) --batch $(LOAD_PATH) -l ert \
 	  $(addprefix -l ,$(TEST_FILES)) \
 	  -f ert-run-tests-batch-and-exit

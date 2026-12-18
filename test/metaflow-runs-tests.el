@@ -7,6 +7,127 @@
 (require 'metaflow-runs)
 (require 'agents-workflow)
 
+(ert-deftest metaflow-runs-test-remote-children-exact-run-and-namespace ()
+  "Remote children merge without mixing attempts, namespaces or local files."
+  (let* ((metaflow-runs--child-target (metaflow-runs--child-config))
+         (metaflow-runs--child-failed nil)
+         (parent '((id . "remote") (namespace . "team") (flow . "Flow")
+                   (run_id . "argo-new") (parent_state . "RUNNING")))
+         (local (append '((job_id . "sjob_1") (directory . "/local")) parent))
+         (other (copy-tree parent))
+         (metaflow-runs--child-records
+          (list (append `((children . (((job_id . "sjob_1") (spark_state . "FAILED")
+                                        (url . "https://jobs/1") (verified . t))
+                                       ((job_id . "sjob_2") (spark_state . "RUNNING")
+                                        (url . "https://jobs/2") (updated . ,(float-time))))))
+                        parent))))
+    (setf (alist-get 'namespace other) "other-team")
+    (let ((rows (metaflow-runs--merge-children (list local other))))
+      (should (= (length rows) 3))
+      (should (= (length (seq-filter (lambda (r) (alist-get 'url r)) rows)) 2))
+      (should (equal (alist-get 'directory (car rows)) "/local"))
+      (should-not (alist-get 'url (car (last rows)))))
+    (setf (alist-get 'namespace other) "team"
+          (alist-get 'run_id other) "argo-old")
+    (should-not (alist-get 'url (car (metaflow-runs--merge-children (list other)))))
+    (setq metaflow-runs--child-failed t)
+    (let ((rows (metaflow-runs--merge-children (list parent))))
+      (should-not (alist-get 'stale (car rows)))
+      (should (alist-get 'stale (cadr rows)))
+      (should (equal (alist-get 'url (cadr rows)) "https://jobs/2")))))
+
+(ert-deftest metaflow-runs-test-child-config-change-invalidates-cache ()
+  "Switching the service scope cannot reuse another scope's child links."
+  (let* ((metaflow-runs--child-target (metaflow-runs--child-config))
+         (metaflow-runs-sjem-environment "different")
+         (records '(((id . "test")))))
+    (should (eq records (metaflow-runs--merge-children records)))))
+
+(ert-deftest metaflow-runs-test-new-child-never-inherits-other-child-url ()
+  "An undiscovered URL must not reuse another Spark child's local link."
+  (let* ((metaflow-runs--child-target (metaflow-runs--child-config))
+         (parent '((id . "local") (namespace . "team") (flow . "Flow")
+                   (run_id . "new") (job_id . "sjob_1") (url . "https://jobs/1")
+                   (child_directory . "/local/sjob_1")))
+         (metaflow-runs--child-records
+          '(((namespace . "team") (flow . "Flow") (run_id . "new")
+             (children . (((job_id . "sjob_2") (spark_state . "UNKNOWN"))))))))
+    (let* ((rows (metaflow-runs--merge-children (list parent)))
+           (child (cl-find "sjob_2" rows :key (lambda (r) (alist-get 'job_id r))
+                           :test #'equal)))
+      (should child)
+      (should-not (alist-get 'url child))
+      (should-not (alist-get 'child_directory child)))))
+
+(ert-deftest metaflow-runs-test-open-children-of-current-run-only ()
+  "Choose among current children and never fall back to a previous run's URL."
+  (let* ((run '((id . "current") (namespace . "team") (flow . "Flow")
+                (run_id . "new") (argo_url . "https://argo/new")))
+         (child (append '((job_id . "sjob_1") (url . "https://jobs/1")) run))
+         (second (append '((job_id . "sjob_2") (url . "https://jobs/2")) run))
+         (old (copy-tree child))
+         opened choices)
+    (setf (alist-get 'run_id old) "old"
+          (alist-get 'url old) "https://jobs/old"
+          (alist-get 'history run) (list child second old))
+    (cl-letf (((symbol-function 'metaflow-runs--find) (lambda (_) run))
+              ((symbol-function 'browse-url) (lambda (url &rest _) (setq opened url)))
+              ((symbol-function 'completing-read)
+               (lambda (_prompt collection &rest _)
+                 (setq choices collection) (caar collection))))
+      (metaflow-runs--open nil "current")
+      (should (= (length choices) 2))
+      (should (member opened '("https://jobs/1" "https://jobs/2")))
+      (setf (alist-get 'history run) (list old))
+      (metaflow-runs--open nil "current")
+      (should (equal opened "https://argo/new")))))
+
+(ert-deftest metaflow-runs-test-async-child-discovery-and-failure ()
+  "A shared asynchronous query updates dashboards and retains links on error."
+  (let* ((root (make-temp-file "child-cli-test-" t))
+         (script (expand-file-name "collector.py" root))
+         (metaflow-runs--child-script script)
+         (metaflow-runs-child-record-roots '("s3://test/children"))
+         (metaflow-runs-refresh-interval 0)
+         (metaflow-runs--child-target nil)
+         (metaflow-runs--child-last-attempt 0)
+         (metaflow-runs--child-process nil)
+         (metaflow-runs--child-error nil)
+         (metaflow-runs--child-failed nil)
+         (metaflow-runs--child-records nil)
+         (records '(((flow_name . "Flow") (flow . "Flow") (run_id . "new"))))
+         (redrawn 0))
+    (unwind-protect
+        (cl-letf (((symbol-function 'metaflow-runs--redisplay)
+                   (lambda () (cl-incf redrawn))))
+          (with-temp-file script
+            (insert "import json,sys\nr=json.load(sys.stdin)\n"
+                    "assert isinstance(r['runs'][0]['children'], list)\n"
+                    "print(json.dumps({'runs': r['runs']}))\n"))
+          (metaflow-runs--child-fetch records)
+          (let ((proc metaflow-runs--child-process))
+            (metaflow-runs--child-fetch records)
+            (should (eq proc metaflow-runs--child-process))
+            (let ((deadline (+ (float-time) 5)))
+              (while (and (not (process-get proc 'finished)) (< (float-time) deadline))
+                (accept-process-output proc 0.05))))
+          (should-not metaflow-runs--child-error)
+          (should (= redrawn 1))
+          (should (= (length metaflow-runs--child-records) 1))
+          (with-temp-file script
+            (insert "import sys\nsys.stdin.read()\nsys.exit('Authentication expired')\n"))
+          (metaflow-runs--child-fetch records)
+          (let ((deadline (+ (float-time) 5)))
+            (while (and (not (process-get metaflow-runs--child-process 'finished))
+                        (< (float-time) deadline))
+              (accept-process-output metaflow-runs--child-process 0.05)))
+          (should metaflow-runs--child-failed)
+          (should (string-match-p "Authentication expired" metaflow-runs--child-error))
+          (should (= (length metaflow-runs--child-records) 1)))
+      (when (process-live-p metaflow-runs--child-process)
+        (delete-process metaflow-runs--child-process))
+      (delete-directory root t))))
+
 (defun metaflow-runs-test--argo ()
   "Return an Argo workflow created without this laptop's launch records."
   '((metadata . ((name . "daily-scheduled") (namespace . "team-prod")
@@ -362,6 +483,16 @@
              (lambda (_pid) '((args . "python monitor_job.py --output /tmp/launch")))))
     (should (metaflow-runs--alive-p 999 "/tmp/launch"))))
 
+(ert-deftest metaflow-runs-test-review-monitor-process ()
+  "Recognize review wrappers only when they watch the matching receipt."
+  (cl-letf (((symbol-function 'process-attributes)
+             (lambda (_pid)
+               '((args . "python /tmp/review/run_monitored.py --receipt /tmp/review")))))
+    (should (metaflow-runs--alive-p 999 "/tmp/review"))
+    (should-not (metaflow-runs--alive-p 999 "/tmp/other-review")))
+  (cl-letf (((symbol-function 'process-attributes) (lambda (_pid) nil)))
+    (should-not (metaflow-runs--alive-p 999 "/tmp/review"))))
+
 (ert-deftest metaflow-runs-test-failed-before-child-submission ()
   "A launch that fails before submitting Spark has a fixed elapsed time."
   (metaflow-runs-test--with-launch
@@ -447,6 +578,110 @@
          '(((flow_name . "SameFlow") (namespace . "prod") (directory . "/a"))
            ((flow_name . "SameFlow") (namespace . "staging") (directory . "/b")))))
     (should (= (length (metaflow-runs--flows)) 2))))
+
+(ert-deftest metaflow-runs-test-native-terminal-and-live-child ()
+  "Native receipts keep parent, child and credential cleanup independent."
+  (metaflow-runs-test--with-launch
+    (delete-directory (expand-file-name "sjob_100" dir) t)
+    (metaflow-runs-test--write
+     dir "heartbeat.json"
+     `((run_id . "123") (parent_exit . 0) (checked_epoch . ,(float-time))
+       (child_id . "sjob_100") (child_status . "JOB_STATUS_COMPLETED")
+       (child_url . "https://jobs/700")))
+    (metaflow-runs-test--write
+     dir "result.json"
+     '((result . "success") (parent_exit . 0) (run_id . "123")
+       (child_id . "sjob_100") (child_status . "JOB_STATUS_COMPLETED")
+       (secret_cleanup_verified . t) (finished_at . "2026-09-23T00:00:00Z")))
+    (let ((row (car (metaflow-runs--read-launch dir))))
+      (should (equal (alist-get 'parent_state row) "SUCCESS"))
+      (should (equal (alist-get 'spark_state row) "COMPLETED"))
+      (should (equal (alist-get 'monitor_state row) "DONE"))
+      (should (equal (alist-get 'url row) "https://jobs/700"))
+      (should (> (alist-get 'end_time row) 0))
+      (should-not (alist-get 'stale row)))
+    (metaflow-runs-test--write
+     dir "result.json"
+     '((result . "launcher_or_monitor_failure") (parent_exit . 1)
+       (child_id . "sjob_100") (child_status . "JOB_STATUS_RUNNING")))
+    (let ((row (car (metaflow-runs--read-launch dir))))
+      (should (equal (alist-get 'parent_state row) "FAILED"))
+      (should (equal (alist-get 'spark_state row) "RUNNING"))
+      (should (equal (alist-get 'monitor_state row) "ERROR"))
+      (should (alist-get 'stale row))
+      (should (= (alist-get 'end_time row) 0)))))
+
+(ert-deftest metaflow-runs-test-native-heartbeat-staleness ()
+  "A fresh native monitor is live; an old heartbeat cannot imply running."
+  (metaflow-runs-test--with-launch
+    (delete-directory (expand-file-name "sjob_100" dir) t)
+    (dolist (age '(0 300))
+      (metaflow-runs-test--write
+       dir "heartbeat.json"
+       `((run_id . "123") (parent_exit . :null)
+         (checked_epoch . ,(- (float-time) age))
+         (child_id . "sjob_100") (child_status . "JOB_STATUS_RUNNING")))
+      (let ((row (car (metaflow-runs--read-launch dir))))
+        (should (equal (alist-get 'parent_state row)
+                       (if (= age 0) "RUNNING" "UNKNOWN")))
+        (should (equal (alist-get 'monitor_state row)
+                       (if (= age 0) "LIVE" "STALE")))))))
+
+(ert-deftest metaflow-runs-test-queue-discovery-resume-and-reused-days ()
+  "Discover a stopped queue and count prior validated days exactly once."
+  (let* ((root (make-temp-file "metaflow-queue-test-" t))
+         (dir (expand-file-name "queue" root))
+         (metaflow-runs-monitor-directories (list root))
+         (metaflow-runs-argo-context nil)
+         (metaflow-runs--child-target nil))
+    (unwind-protect
+        (progn
+          (metaflow-runs-test--write
+           dir "plan.json"
+           '((start_date . "2026-06-22") (end_date . "2026-09-21")
+             (verified_existing . ((2026-09-13 . "/verified/day.json")))))
+          (metaflow-runs-test--write dir "queue-monitor.json" '((pid . 999)))
+          (set-file-times (expand-file-name "queue-monitor.json" dir)
+                          (seconds-to-time (- (float-time) 10)))
+          (metaflow-runs-test--write
+           dir "ledger.json"
+           '((2026-06-22 . ((status . "complete")))
+             (2026-09-13 . ((status . "complete")))))
+          (metaflow-runs-test--write
+           dir "queue-result.json" '((status . "stopped") (error . "Refresh login")))
+          (with-temp-buffer
+            (metaflow-runs--refresh t)
+            (let ((row (car metaflow-runs--cache)))
+              (should (= (length metaflow-runs--cache) 1))
+              (should (equal (alist-get 'parent_state row) "BLOCKED"))
+              (should (equal (alist-get 'progress row) "2/92"))
+              (should-not (alist-get 'flow_name row))
+              (should (equal (alist-get 'error row) "Refresh login"))))
+          ;; Resuming creates a new monitor; ignore the previous attempt's stop.
+          (set-file-times (expand-file-name "queue-result.json" dir)
+                          (seconds-to-time (- (float-time) 20)))
+          (cl-letf (((symbol-function 'metaflow-runs--alive-p) (lambda (&rest _) t)))
+            (should (equal (alist-get 'parent_state
+                                     (car (metaflow-runs--read-launch dir)))
+                           "RUNNING"))))
+      (delete-directory root t))))
+
+(ert-deftest metaflow-runs-test-queue-explicit-noncontiguous-dates ()
+  "Count available dates rather than gaps in a backfill's bounds."
+  (let ((dir (make-temp-file "metaflow-sparse-queue-" t)))
+    (unwind-protect
+        (progn
+          (metaflow-runs-test--write
+           dir "plan.json"
+           '((start_date . "2026-06-22") (end_date . "2026-09-13")
+             (dates . ["2026-06-22" "2026-07-16" "2026-09-13"])
+             (display_name . "Wolt L2 backfill")))
+          (metaflow-runs-test--write
+           dir "ledger.json" '((2026-07-16 . ((status . "complete")))))
+          (let ((row (car (metaflow-runs--read-queue dir))))
+            (should (equal (alist-get 'progress row) "1/3"))
+            (should (equal (alist-get 'flow row) "Wolt L2 backfill"))))
+      (delete-directory dir t))))
 
 (provide 'metaflow-runs-tests)
 ;;; metaflow-runs-tests.el ends here
